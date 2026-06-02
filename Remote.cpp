@@ -1,0 +1,333 @@
+#include "Remote.h"
+#include <WiFi.h>
+#include <ESPAsyncWebServer.h>
+#include <ArduinoJson.h>
+#include "Globals.h"
+#include "Waveform.h"
+
+// Provided by the .ino:
+extern void startSelectedProtocol();
+extern void stopAllProtocols();
+extern const char* getTypeName(SignalType type);
+
+static const char* AP_SSID = "RC-Monitor";
+static const IPAddress AP_IP(10, 0, 0, 1);
+static const IPAddress AP_GW(10, 0, 0, 1);
+static const IPAddress AP_MASK(255, 255, 255, 0);
+
+static AsyncWebServer server(80);
+static AsyncWebSocket ws("/ws");
+
+extern const char REMOTE_PAGE[] PROGMEM; // defined at the bottom of this file
+
+static SignalType typeFromName(const char* s) {
+  if (!strcmp(s, "PWM")) return PWM;
+  if (!strcmp(s, "PPM")) return PPM;
+  if (!strcmp(s, "SBUS")) return SBUS;
+  if (!strcmp(s, "CRSF")) return CRSF;
+  return NONE;
+}
+
+static void applyParam(const char* key, long value) {
+  if (!strcmp(key, "baud")) crsf_baud = (uint32_t)value;
+  else if (!strcmp(key, "invert")) { sbus_inverted = value; crsf_inverted = value; }
+  else if (!strcmp(key, "channels")) ppm_channels = (uint8_t)value;
+  else if (!strcmp(key, "frame_ms")) ppm_frame_ms = (uint16_t)value; // tenths of ms
+  else if (!strcmp(key, "stop_us")) ppm_stop_us = (uint16_t)value;
+  else if (!strcmp(key, "polarity")) ppm_is_positive = value;
+}
+
+static void sendDetect(AsyncWebSocketClient *client) {
+  DetectResult d = detectSignal();
+  StaticJsonDocument<256> doc;
+  doc["t"] = "detect";
+  doc["valid"] = d.valid;
+  doc["type"] = getTypeName(d.type);
+  doc["channels"] = d.channels;
+  doc["frame_ms"] = d.frame_ms;
+  doc["freq_hz"] = d.freq_hz;
+  doc["positive"] = d.positive;
+  doc["pulse_us"] = d.pulse_us;
+  doc["sync_us"] = d.sync_us;
+  // Apply detected params so the engine is ready to start.
+  if (d.valid) {
+    selected_type = d.type;
+    ppm_is_positive = d.positive;
+    if (d.type == PPM) ppm_stop_us = d.pulse_us;
+  }
+  char buf[256];
+  size_t len = serializeJson(doc, buf, sizeof(buf));
+  if (client) client->text(buf, len);
+}
+
+static void handleCommand(AsyncWebSocketClient *client, const char *data, size_t len) {
+  StaticJsonDocument<256> doc;
+  if (deserializeJson(doc, data, len)) return; // ignore malformed
+  const char *cmd = doc["cmd"] | "";
+  if (!strcmp(cmd, "select")) {
+    SignalType t = typeFromName(doc["type"] | "");
+    if (t != NONE) selected_type = t;
+  } else if (!strcmp(cmd, "setParam")) {
+    applyParam(doc["key"] | "", doc["value"] | 0L);
+  } else if (!strcmp(cmd, "start")) {
+    startSelectedProtocol();   // sets active_type; remote_mode stays true
+    remote_mode = true;        // defensive: ensure we stay in remote mode
+  } else if (!strcmp(cmd, "stop")) {
+    // Stop the protocol but stay in remote mode.
+    SerialRX.end();
+    detachInterrupt(digitalPinToInterrupt(SIGNAL_PIN));
+    serial_active = false;
+    active_type = NONE;
+    signal_detected = false;
+    for (int i = 0; i < 16; i++) channels[i] = 0;
+  } else if (!strcmp(cmd, "detect")) {
+    sendDetect(client);
+  }
+}
+
+static void onWsEvent(AsyncWebSocket *s, AsyncWebSocketClient *client,
+                      AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo *)arg;
+    if (info->final && info->index == 0 && info->len == len &&
+        info->opcode == WS_TEXT) {
+      handleCommand(client, (const char *)data, len);
+    }
+  }
+}
+
+void remoteBegin() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(AP_IP, AP_GW, AP_MASK);
+  WiFi.softAP(AP_SSID);
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", REMOTE_PAGE);
+  });
+  server.begin();
+}
+
+void remoteEnd() {
+  ws.closeAll();
+  server.end();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+}
+
+int remoteClientCount() {
+  return ws.count();
+}
+
+// --- status + waveform broadcast ----------------------------------------
+
+static String statusJson() {
+  StaticJsonDocument<1024> doc;
+  doc["t"] = "status";
+  doc["active"] = getTypeName(active_type);
+  doc["running"] = (active_type != NONE);
+  bool valid = signal_detected && (micros() - last_edge_time < 500000);
+  doc["signal"] = valid;
+  uint32_t pkt = (active_type == CRSF) ? crsf_valid_frame_count
+                : (active_type == SBUS) ? sbus_valid_frame_count : 0;
+  doc["pkt"] = pkt;
+  if (active_type == PWM) {
+    doc["freq"] = last_cycle_time > 0 ? 1000000.0 / last_cycle_time : 0;
+    doc["width"] = last_high_duration;
+  }
+  int chCount = 0;
+  if (active_type == PPM) chCount = ppm_channels;
+  else if (active_type == SBUS || active_type == CRSF) chCount = 16;
+  JsonArray ch = doc.createNestedArray("ch");
+  for (int i = 0; i < chCount; i++) ch.add(channels[i]);
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static String waveformJson() {
+  // Static buffers: remoteLoop() is only called from loop(), so this is
+  // single-threaded; keeping them off the stack avoids overflowing it.
+  static EdgeSample e[EDGE_BUFFER_SIZE];
+  static StaticJsonDocument<4096> doc;
+  int n = snapshotEdges(e, EDGE_BUFFER_SIZE);
+  doc.clear();
+  doc["t"] = "wave";
+  JsonArray ts = doc.createNestedArray("t_us");
+  JsonArray lv = doc.createNestedArray("lvl");
+  if (n > 1) {
+    uint32_t base = e[0].t;
+    for (int i = 0; i < n; i++) {
+      ts.add(e[i].t - base);
+      lv.add(e[i].level);
+    }
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+void remoteLoop() {
+  ws.cleanupClients();
+  if (ws.count() == 0) return;
+
+  static uint32_t lastStatus = 0;
+  static uint32_t lastWave = 0;
+  uint32_t nowMs = millis();
+
+  if (nowMs - lastStatus >= 150) {
+    lastStatus = nowMs;
+    ws.textAll(statusJson());
+  }
+  if ((active_type == PWM || active_type == PPM) && nowMs - lastWave >= 250) {
+    lastWave = nowMs;
+    ws.textAll(waveformJson());
+  }
+}
+
+// --- embedded web page ---------------------------------------------------
+
+const char REMOTE_PAGE[] PROGMEM = R"HTML(
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RC Signal Monitor</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#0f1115;color:#d8dee9}
+.bar{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:#161922;border-bottom:1px solid #2a2f3a}
+.bar b{color:#88c0d0}.status{font-size:12px;color:#a3be8c}
+.sec{padding:12px 14px;border-bottom:1px solid #2a2f3a}
+.lbl{font-size:11px;letter-spacing:.08em;color:#7b8494;text-transform:uppercase;margin-bottom:6px}
+.protos{display:flex;gap:6px;flex-wrap:wrap}
+.proto{padding:6px 12px;border-radius:6px;background:#2a2f3a;cursor:pointer;user-select:none}
+.proto.sel{background:#5e81ac;color:#fff}.proto.detect{background:#bf616a;color:#fff}
+.params{margin-top:10px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:13px}
+.params label{color:#b8c0cc}.params select,.params input{background:#11131a;color:#d8dee9;border:1px solid #2a2f3a;border-radius:4px;padding:3px 6px}
+button.go{margin-left:auto;background:#a3be8c;color:#11131a;border:none;border-radius:6px;padding:6px 18px;font-weight:600;cursor:pointer}
+button.stop{background:#bf616a;color:#fff}
+.row{display:flex;align-items:center;gap:8px;font-size:12px;margin:3px 0}
+.row .n{width:30px;color:#7b8494}.track{flex:1;height:10px;background:#2a2f3a;border-radius:5px;overflow:hidden}
+.fill{height:100%;background:#88c0d0;width:0}.val{width:42px;text-align:right}
+#bars{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
+canvas{width:100%;height:120px;background:#11131a;border-radius:6px;display:block}
+.det{font-size:12px;color:#ebcb8b;margin-bottom:6px}
+.hidden{display:none}
+</style></head><body>
+<div class="bar"><b>RC Signal Monitor</b><span class="status" id="st">connecting&hellip;</span></div>
+
+<div class="sec">
+  <div class="lbl">Protocol</div>
+  <div class="protos" id="protos">
+    <span class="proto" data-t="PWM">PWM</span>
+    <span class="proto" data-t="PPM">PPM</span>
+    <span class="proto" data-t="SBUS">SBUS</span>
+    <span class="proto" data-t="CRSF">CRSF</span>
+    <span class="proto detect" id="detectBtn">&#9889; Detect</span>
+  </div>
+  <div class="params" id="params"></div>
+</div>
+
+<div class="sec">
+  <div class="lbl">Channels &middot; <span id="pkt">0</span> pkt/s</div>
+  <div id="bars"></div>
+  <div id="pwmInfo" class="hidden" style="font-size:13px;margin-top:6px"></div>
+</div>
+
+<div class="sec" id="waveSec">
+  <div class="lbl">Waveform (PPM/PWM)</div>
+  <div class="det" id="detInfo"></div>
+  <canvas id="wave" width="600" height="120"></canvas>
+</div>
+
+<script>
+let sel="CRSF", running=false, ws, lastPkt=0, lastPktT=0;
+function send(o){ if(ws&&ws.readyState==1) ws.send(JSON.stringify(o)); }
+
+function renderProtos(){
+  document.querySelectorAll('.proto[data-t]').forEach(p=>{
+    p.classList.toggle('sel', p.dataset.t==sel);
+    p.onclick=()=>{ sel=p.dataset.t; send({cmd:'select',type:sel}); renderProtos(); renderParams(); };
+  });
+}
+function renderParams(){
+  const c=document.getElementById('params'); c.innerHTML='';
+  const add=(html)=>{ const d=document.createElement('span'); d.innerHTML=html; c.appendChild(d); };
+  if(sel=='CRSF'){
+    add('<label>Baud <select id="p_baud"><option>420000</option><option>400000</option><option>115200</option></select></label>');
+    add('<label>Invert <input type="checkbox" id="p_inv"></label>');
+  } else if(sel=='SBUS'){
+    add('<label>Invert <input type="checkbox" id="p_inv" checked></label>');
+  } else if(sel=='PPM'){
+    add('<label>Channels <select id="p_ch"><option>8</option><option>12</option><option>16</option></select></label>');
+    add('<label>Polarity <select id="p_pol"><option value="1">POS (+)</option><option value="0">NEG (-)</option></select></label>');
+  }
+  const b=document.createElement('button'); b.className='go'+(running?' stop':'');
+  b.textContent=running?'Stop':'Start';
+  b.onclick=()=>{ if(running){send({cmd:'stop'});} else {pushParams(); send({cmd:'start'});} };
+  c.appendChild(b);
+  const baud=document.getElementById('p_baud'); if(baud) baud.onchange=()=>send({cmd:'setParam',key:'baud',value:+baud.value});
+  const inv=document.getElementById('p_inv'); if(inv) inv.onchange=()=>send({cmd:'setParam',key:'invert',value:inv.checked?1:0});
+  const ch=document.getElementById('p_ch'); if(ch) ch.onchange=()=>send({cmd:'setParam',key:'channels',value:+ch.value});
+  const pol=document.getElementById('p_pol'); if(pol) pol.onchange=()=>send({cmd:'setParam',key:'polarity',value:+pol.value});
+  document.getElementById('waveSec').classList.toggle('hidden', !(sel=='PWM'||sel=='PPM'));
+}
+function pushParams(){
+  const baud=document.getElementById('p_baud'); if(baud) send({cmd:'setParam',key:'baud',value:+baud.value});
+  const inv=document.getElementById('p_inv'); if(inv) send({cmd:'setParam',key:'invert',value:inv.checked?1:0});
+  const ch=document.getElementById('p_ch'); if(ch) send({cmd:'setParam',key:'channels',value:+ch.value});
+  const pol=document.getElementById('p_pol'); if(pol) send({cmd:'setParam',key:'polarity',value:+pol.value});
+}
+document.getElementById('detectBtn').onclick=()=>send({cmd:'detect'});
+
+function renderBars(arr){
+  const c=document.getElementById('bars');
+  if(c.children.length!=arr.length){
+    c.innerHTML='';
+    arr.forEach((_,i)=>{ const d=document.createElement('div'); d.className='row';
+      d.innerHTML='<span class="n">C'+(i+1)+'</span><div class="track"><div class="fill"></div></div><span class="val"></span>';
+      c.appendChild(d); });
+  }
+  arr.forEach((v,i)=>{ const r=c.children[i];
+    const pct=Math.max(0,Math.min(100,((v-988)/(2012-988))*100));
+    r.querySelector('.fill').style.width=pct+'%'; r.querySelector('.val').textContent=v; });
+}
+function drawWave(t_us,lvl){
+  const cv=document.getElementById('wave'), x=cv.getContext('2d');
+  x.clearRect(0,0,cv.width,cv.height); if(t_us.length<2) return;
+  const span=t_us[t_us.length-1]||1, sx=cv.width/span, hi=20, lo=100;
+  x.strokeStyle='#ebcb8b'; x.lineWidth=2; x.beginPath();
+  let py=lvl[0]?hi:lo; x.moveTo(0,py);
+  for(let i=0;i<t_us.length;i++){ const px=t_us[i]*sx; const y=lvl[i]?hi:lo;
+    x.lineTo(px,py); x.lineTo(px,y); py=y; }
+  x.stroke();
+}
+function onMsg(m){
+  const d=JSON.parse(m);
+  if(d.t=='status'){
+    running=d.running;
+    document.getElementById('st').textContent=(d.signal?'● ':'○ ')+d.active+(d.running?' active':' idle');
+    const now=performance.now();
+    if(lastPktT){ const dt=(now-lastPktT)/1000; const rate=Math.max(0,Math.round((d.pkt-lastPkt)/dt)); document.getElementById('pkt').textContent=rate; }
+    lastPkt=d.pkt; lastPktT=now;
+    renderBars(d.ch||[]);
+    const pi=document.getElementById('pwmInfo');
+    if(d.active=='PWM'){ pi.classList.remove('hidden'); pi.textContent='Freq: '+(d.freq||0).toFixed(1)+' Hz · Width: '+(d.width||0)+' us'; }
+    else pi.classList.add('hidden');
+    renderParams();
+  } else if(d.t=='wave'){
+    drawWave(d.t_us||[], d.lvl||[]);
+  } else if(d.t=='detect'){
+    const di=document.getElementById('detInfo');
+    if(!d.valid){ di.textContent='Detect: no signal / undetermined'; return; }
+    if(d.type=='PPM'){ di.textContent='Detected PPM · '+d.channels+'ch · '+d.frame_ms.toFixed(1)+'ms · sync '+d.sync_us+'us · '+(d.positive?'+':'-')+'pol'; sel='PPM'; }
+    else { di.textContent='Detected PWM · '+d.freq_hz.toFixed(1)+'Hz · width '+d.pulse_us+'us · '+(d.positive?'+':'-')+'pol'; sel='PWM'; }
+    renderProtos(); renderParams();
+  }
+}
+function connect(){
+  ws=new WebSocket('ws://'+location.host+'/ws');
+  ws.onmessage=e=>onMsg(e.data);
+  ws.onclose=()=>{ document.getElementById('st').textContent='disconnected'; setTimeout(connect,1000); };
+}
+renderProtos(); renderParams(); connect();
+</script></body></html>
+)HTML";
