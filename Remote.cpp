@@ -5,10 +5,17 @@
 #include "Globals.h"
 #include "Waveform.h"
 
-// Provided by the .ino:
+// Provided by the .ino / other modules:
 extern void startSelectedProtocol();
 extern void stopAllProtocols();
 extern const char* getTypeName(SignalType type);
+extern void handleInterrupt();   // PPM/PWM edge ISR (PPM_PWM.cpp)
+
+// Detect-on-demand: a Detect request is captured raw (own edge capture) so it
+// works regardless of which protocol is selected, and only when nothing is
+// running. The request is flagged here (async task) and serviced in remoteLoop
+// (loop context) so we never block the async task.
+static volatile bool g_detectRequest = false;
 
 static const char* AP_SSID = "RC-Monitor";
 static const IPAddress AP_IP(10, 0, 0, 1);
@@ -37,8 +44,7 @@ static void applyParam(const char* key, long value) {
   else if (!strcmp(key, "polarity")) ppm_is_positive = value;
 }
 
-static void sendDetect(AsyncWebSocketClient *client) {
-  DetectResult d = detectSignal();
+static void broadcastDetect(const DetectResult &d) {
   StaticJsonDocument<256> doc;
   doc["t"] = "detect";
   doc["valid"] = d.valid;
@@ -57,7 +63,7 @@ static void sendDetect(AsyncWebSocketClient *client) {
   }
   char buf[256];
   size_t len = serializeJson(doc, buf, sizeof(buf));
-  if (client) client->text(buf, len);
+  ws.textAll(buf, len);
 }
 
 static void handleCommand(AsyncWebSocketClient *client, const char *data, size_t len) {
@@ -81,7 +87,8 @@ static void handleCommand(AsyncWebSocketClient *client, const char *data, size_t
     signal_detected = false;
     for (int i = 0; i < 16; i++) channels[i] = 0;
   } else if (!strcmp(cmd, "detect")) {
-    sendDetect(client);
+    // Only meaningful when nothing is running; serviced in remoteLoop().
+    if (active_type == NONE) g_detectRequest = true;
   }
 }
 
@@ -183,8 +190,42 @@ static size_t buildWaveform() {
   return serializeJson(doc, txbuf, sizeof(txbuf));
 }
 
+// Non-blocking raw-edge capture for Detect. Runs in loop() context so it never
+// blocks the async task. Works for any selected protocol because it attaches
+// the edge ISR itself and only runs while nothing else is processing.
+static void serviceDetect() {
+  static uint8_t dstate = 0;   // 0 = idle, 1 = capturing
+  static uint32_t dstart = 0;
+
+  if (dstate == 0) {
+    if (g_detectRequest) {
+      g_detectRequest = false;
+      if (active_type != NONE) return;   // never capture while a protocol runs
+      portENTER_CRITICAL(&edge_mux);
+      edge_head = 0;
+      edge_total = 0;
+      portEXIT_CRITICAL(&edge_mux);
+      signal_detected = false;
+      pinMode(SIGNAL_PIN, INPUT);
+      attachInterrupt(digitalPinToInterrupt(SIGNAL_PIN), handleInterrupt, CHANGE);
+      dstart = millis();
+      dstate = 1;
+    }
+  } else { // capturing
+    bool enough = edge_total >= 200;
+    bool timeout = (millis() - dstart) >= 300;
+    if (enough || timeout) {
+      detachInterrupt(digitalPinToInterrupt(SIGNAL_PIN));
+      DetectResult d = detectSignal();
+      broadcastDetect(d);
+      dstate = 0;
+    }
+  }
+}
+
 void remoteLoop() {
   ws.cleanupClients();
+  serviceDetect();
   if (ws.count() == 0) return;
 
   // Defense in depth: if the largest allocatable block is low, skip this cycle
@@ -236,6 +277,8 @@ button.stop{background:#bf616a;color:#fff}
 canvas{width:100%;height:120px;background:#11131a;border-radius:6px;display:block}
 .det{font-size:12px;color:#ebcb8b;margin-bottom:6px}
 .hidden{display:none}
+.proto.disabled{opacity:.35;pointer-events:none}
+.params select:disabled,.params input:disabled{opacity:.4}
 </style></head><body>
 <div class="bar"><b>RC Signal Monitor</b><span class="status" id="st">connecting&hellip;</span></div>
 
@@ -264,14 +307,17 @@ canvas{width:100%;height:120px;background:#11131a;border-radius:6px;display:bloc
 </div>
 
 <script>
-let sel="CRSF", running=false, ws, lastPkt=0, lastPktT=0;
+let sel="CRSF", running=false, prevRunning=null, ws, lastPkt=0, lastPktT=0;
 function send(o){ if(ws&&ws.readyState==1) ws.send(JSON.stringify(o)); }
 
 function renderProtos(){
   document.querySelectorAll('.proto[data-t]').forEach(p=>{
     p.classList.toggle('sel', p.dataset.t==sel);
-    p.onclick=()=>{ sel=p.dataset.t; send({cmd:'select',type:sel}); renderProtos(); renderParams(); };
+    p.classList.toggle('disabled', running);   // no switching while running
+    p.onclick=()=>{ if(running) return; sel=p.dataset.t; send({cmd:'select',type:sel}); renderProtos(); renderParams(); };
   });
+  // Detect is available only when idle.
+  document.getElementById('detectBtn').classList.toggle('disabled', running);
 }
 function renderParams(){
   const c=document.getElementById('params'); c.innerHTML='';
@@ -293,6 +339,7 @@ function renderParams(){
   const inv=document.getElementById('p_inv'); if(inv) inv.onchange=()=>send({cmd:'setParam',key:'invert',value:inv.checked?1:0});
   const ch=document.getElementById('p_ch'); if(ch) ch.onchange=()=>send({cmd:'setParam',key:'channels',value:+ch.value});
   const pol=document.getElementById('p_pol'); if(pol) pol.onchange=()=>send({cmd:'setParam',key:'polarity',value:+pol.value});
+  c.querySelectorAll('select,input').forEach(el=>el.disabled=running); // lock params while running
   document.getElementById('waveSec').classList.toggle('hidden', !(sel=='PWM'||sel=='PPM'));
 }
 function pushParams(){
@@ -301,7 +348,7 @@ function pushParams(){
   const ch=document.getElementById('p_ch'); if(ch) send({cmd:'setParam',key:'channels',value:+ch.value});
   const pol=document.getElementById('p_pol'); if(pol) send({cmd:'setParam',key:'polarity',value:+pol.value});
 }
-document.getElementById('detectBtn').onclick=()=>send({cmd:'detect'});
+document.getElementById('detectBtn').onclick=()=>{ if(running) return; send({cmd:'detect'}); };
 
 function renderBars(arr){
   const c=document.getElementById('bars');
@@ -337,7 +384,8 @@ function onMsg(m){
     const pi=document.getElementById('pwmInfo');
     if(d.active=='PWM'){ pi.classList.remove('hidden'); pi.textContent='Freq: '+(d.freq||0).toFixed(1)+' Hz · Width: '+(d.width||0)+' us'; }
     else pi.classList.add('hidden');
-    renderParams();
+    // Only rebuild controls when the run-state flips (otherwise dropdowns reset).
+    if(running!==prevRunning){ prevRunning=running; renderProtos(); renderParams(); }
   } else if(d.t=='wave'){
     drawWave(d.t_us||[], d.lvl||[]);
   } else if(d.t=='detect'){
