@@ -5,6 +5,7 @@
 #include "PPM_PWM.h"
 #include "SBUS.h"
 #include "CRSF.h"
+#include "Remote.h"
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -49,7 +50,7 @@ void startSelectedProtocol() {
 
 void cycleSelection() {
   int next = (int)selected_type + 1;
-  if (next > (int)CRSF) next = 1; 
+  if (next > (int)REMOTE) next = 1;
   selected_type = (SignalType)next;
 }
 
@@ -59,6 +60,7 @@ const char* getTypeName(SignalType type) {
     case PPM: return "PPM";
     case SBUS: return "SBUS";
     case CRSF: return "CRSF";
+    case REMOTE: return "REMOTE";
     default: return "NONE";
   }
 }
@@ -96,6 +98,11 @@ void handleShortPress() {
 void handleLongPress() {
   if (menuState == SELECT_TYPE) {
     if (selected_type == PWM) startSelectedProtocol();
+    else if (selected_type == REMOTE) {
+      stopAllProtocols();
+      remote_mode = true;
+      remoteBegin();
+    }
     else menuState = CONFIG_SUB1;
   } else if (menuState == CONFIG_SUB1) {
     if (selected_type == SBUS) startSelectedProtocol();
@@ -132,7 +139,14 @@ void loop() {
     pressStart = millis();
   } else if (lastBtn == LOW && currentBtn == HIGH) {
     uint32_t duration = millis() - pressStart;
-    if (duration > LONG_PRESS_MS) {
+    if (remote_mode) {
+      // Any press exits remote mode.
+      if (duration > 50) {
+        stopAllProtocols();   // also resets menuState to SELECT_TYPE
+        remoteEnd();
+        remote_mode = false;
+      }
+    } else if (duration > LONG_PRESS_MS) {
       if (active_type == NONE) handleLongPress();
       else stopAllProtocols();
     } else if (duration > 50) {
@@ -151,13 +165,26 @@ void loop() {
     }
   }
 
+  if (remote_mode) {
+    remoteLoop();
+  }
+
   static uint32_t lastDisplayUpdate = 0;
   if (millis() - lastDisplayUpdate > 100) {
     lastDisplayUpdate = millis();
     display.clearDisplay();
     display.setCursor(0, 0);
 
-    if (active_type == NONE) {
+    if (remote_mode) {
+      display.println("REMOTE MODE");
+      display.println("----------------");
+      display.println("SSID: RC-Monitor");
+      display.println("http://10.0.0.1");
+      display.print("Clients: ");
+      display.println(remoteClientCount());
+      display.setCursor(0, 56);
+      display.println("Press: exit");
+    } else if (active_type == NONE) {
       display.println("MODE SELECTION");
       display.println("----------------");
       display.print(" > ");
