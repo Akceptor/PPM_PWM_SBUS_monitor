@@ -121,9 +121,16 @@ int remoteClientCount() {
 }
 
 // --- status + waveform broadcast ----------------------------------------
+//
+// All messages are serialized into this single reused buffer and handed to
+// ws.textAll(buf, len), which copies it synchronously. This avoids allocating
+// and freeing multi-KB Strings every cycle, which fragments the heap over time
+// and eventually crashes AsyncTCP. Reused safely because remoteLoop() is only
+// ever called from loop() (single-threaded) and sends are sequential.
+static char txbuf[2048];
 
-static String statusJson() {
-  StaticJsonDocument<1024> doc;
+static size_t buildStatus() {
+  StaticJsonDocument<768> doc;
   doc["t"] = "status";
   doc["active"] = getTypeName(active_type);
   doc["running"] = (active_type != NONE);
@@ -141,36 +148,48 @@ static String statusJson() {
   else if (active_type == SBUS || active_type == CRSF) chCount = 16;
   JsonArray ch = doc.createNestedArray("ch");
   for (int i = 0; i < chCount; i++) ch.add(channels[i]);
-  String out;
-  serializeJson(doc, out);
-  return out;
+  return serializeJson(doc, txbuf, sizeof(txbuf));
 }
 
-static String waveformJson() {
-  // Static buffers: remoteLoop() is only called from loop(), so this is
-  // single-threaded; keeping them off the stack avoids overflowing it.
+static size_t buildWaveform() {
   static EdgeSample e[EDGE_BUFFER_SIZE];
-  static StaticJsonDocument<4096> doc;
   int n = snapshotEdges(e, EDGE_BUFFER_SIZE);
-  doc.clear();
+
+  StaticJsonDocument<1536> doc;
   doc["t"] = "wave";
   JsonArray ts = doc.createNestedArray("t_us");
   JsonArray lv = doc.createNestedArray("lvl");
+
   if (n > 1) {
-    uint32_t base = e[0].t;
-    for (int i = 0; i < n; i++) {
+    // Only send a short, recent window so the plot is readable and the payload
+    // stays tiny: ~3 periods for PWM, ~1.5 frames for PPM.
+    uint32_t span;
+    if (active_type == PWM) {
+      uint32_t period = last_cycle_time ? last_cycle_time : 20000; // us
+      span = period * 3;
+    } else { // PPM: ppm_frame_ms is stored in tenths of a ms
+      uint32_t frame = ppm_frame_ms ? (uint32_t)ppm_frame_ms * 100 : 22500; // us
+      span = frame + frame / 2; // ~1.5 frames
+    }
+    uint32_t newest = e[n - 1].t;
+    int from = n - 1;
+    while (from > 0 && (newest - e[from - 1].t) <= span) from--;
+    uint32_t base = e[from].t;
+    for (int i = from; i < n; i++) {
       ts.add(e[i].t - base);
       lv.add(e[i].level);
     }
   }
-  String out;
-  serializeJson(doc, out);
-  return out;
+  return serializeJson(doc, txbuf, sizeof(txbuf));
 }
 
 void remoteLoop() {
   ws.cleanupClients();
   if (ws.count() == 0) return;
+
+  // Defense in depth: if the largest allocatable block is low, skip this cycle
+  // rather than fragment the heap further.
+  if (ESP.getMaxAllocHeap() < 8192) return;
 
   static uint32_t lastStatus = 0;
   static uint32_t lastWave = 0;
@@ -180,12 +199,14 @@ void remoteLoop() {
   // backlog of stale frames (which is what shows up as UI "lag").
   if (nowMs - lastStatus >= 150 && ws.availableForWriteAll()) {
     lastStatus = nowMs;
-    ws.textAll(statusJson());
+    size_t len = buildStatus();
+    ws.textAll(txbuf, len);
   }
   if ((active_type == PWM || active_type == PPM) &&
       nowMs - lastWave >= 250 && ws.availableForWriteAll()) {
     lastWave = nowMs;
-    ws.textAll(waveformJson());
+    size_t len = buildWaveform();
+    ws.textAll(txbuf, len);
   }
 }
 
