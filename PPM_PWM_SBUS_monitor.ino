@@ -170,7 +170,11 @@ void loop() {
   }
 
   static uint32_t lastDisplayUpdate = 0;
-  if (millis() - lastDisplayUpdate > 100) {
+  // In remote mode the OLED only shows static connection info, so redraw it
+  // rarely: the full I2C framebuffer flush otherwise blocks loop() (~tens of ms)
+  // and delays WebSocket broadcast production.
+  uint32_t displayInterval = remote_mode ? 500 : 100;
+  if (millis() - lastDisplayUpdate > displayInterval) {
     lastDisplayUpdate = millis();
     display.clearDisplay();
     display.setCursor(0, 0);

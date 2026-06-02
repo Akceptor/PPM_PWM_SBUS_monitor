@@ -3,9 +3,9 @@
 
 #include <Arduino.h>
 
-#define SIGNAL_PIN 19
+#define SIGNAL_PIN 18
 #define BUTTON_PIN 0
-#define LONG_PRESS_MS 3000
+#define LONG_PRESS_MS 1500
 
 enum SignalType {
   NONE,
@@ -47,6 +47,7 @@ struct EdgeSample {
 extern volatile EdgeSample edge_buffer[EDGE_BUFFER_SIZE];
 extern volatile uint16_t edge_head;    // next write index
 extern volatile uint32_t edge_total;   // total edges ever recorded
+extern portMUX_TYPE edge_mux;          // guards edge_buffer against torn cross-core reads
 
 extern HardwareSerial SerialRX;
 #endif

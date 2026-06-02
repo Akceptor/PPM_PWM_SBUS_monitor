@@ -100,6 +100,7 @@ void remoteBegin() {
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(AP_IP, AP_GW, AP_MASK);
   WiFi.softAP(AP_SSID);
+  WiFi.setSleep(false);   // disable modem sleep: removes ~100-200ms WS latency
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
@@ -175,11 +176,14 @@ void remoteLoop() {
   static uint32_t lastWave = 0;
   uint32_t nowMs = millis();
 
-  if (nowMs - lastStatus >= 150) {
+  // Only send when every client's queue can accept it. This prevents a
+  // backlog of stale frames (which is what shows up as UI "lag").
+  if (nowMs - lastStatus >= 150 && ws.availableForWriteAll()) {
     lastStatus = nowMs;
     ws.textAll(statusJson());
   }
-  if ((active_type == PWM || active_type == PPM) && nowMs - lastWave >= 250) {
+  if ((active_type == PWM || active_type == PPM) &&
+      nowMs - lastWave >= 250 && ws.availableForWriteAll()) {
     lastWave = nowMs;
     ws.textAll(waveformJson());
   }

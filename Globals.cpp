@@ -25,5 +25,6 @@ bool remote_mode = false;
 volatile EdgeSample edge_buffer[EDGE_BUFFER_SIZE] = {};
 volatile uint16_t edge_head = 0;
 volatile uint32_t edge_total = 0;
+portMUX_TYPE edge_mux = portMUX_INITIALIZER_UNLOCKED;
 
 HardwareSerial SerialRX(2);
