@@ -20,4 +20,10 @@ volatile uint32_t sbus_valid_frame_count = 0;
 volatile uint32_t crsf_valid_frame_count = 0;
 bool serial_active = false;
 
+bool remote_mode = false;
+
+volatile EdgeSample edge_buffer[EDGE_BUFFER_SIZE] = {};
+volatile uint16_t edge_head = 0;
+volatile uint32_t edge_total = 0;
+
 HardwareSerial SerialRX(2);
