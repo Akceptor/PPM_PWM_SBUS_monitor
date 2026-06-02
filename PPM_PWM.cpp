@@ -13,6 +13,13 @@ void IRAM_ATTR handleInterrupt() {
   bool pinState = GPIO.in & (1 << SIGNAL_PIN);
   signal_detected = true;
 
+  // Capture edge for waveform / detect (PWM & PPM only)
+  uint16_t h = edge_head;
+  edge_buffer[h].t = now;
+  edge_buffer[h].level = pinState ? 1 : 0;
+  edge_head = (h + 1) % EDGE_BUFFER_SIZE;
+  edge_total++;
+
   bool isStartEdge = (active_type == PPM && !ppm_is_positive) ? !pinState : pinState;
 
   if (isStartEdge) { 
