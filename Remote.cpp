@@ -214,6 +214,42 @@ static size_t buildWaveform() {
     }
     // Pin the right edge at a fixed time so the horizontal scale never changes.
     ts.add(span); lv.add(lastLvl);
+    doc["span"] = span; // for the time axis
+
+    // ---- Raw live measurements (independent of channel decode) ----
+    if (active_type == PWM) {
+      // Average high (pulse) and low (gap) segment durations across the window.
+      uint32_t hiSum = 0, loSum = 0; uint16_t hiN = 0, loN = 0;
+      for (int i = trig; i < n - 1 && (e[i].t - base) <= span; i++) {
+        uint32_t d = e[i + 1].t - e[i].t;
+        if (e[i].level == trigLevel) { hiSum += d; hiN++; }
+        else { loSum += d; loN++; }
+      }
+      uint32_t pw = hiN ? hiSum / hiN : 0;
+      uint32_t gp = loN ? loSum / loN : 0;
+      doc["pw"] = pw; doc["gap"] = gp; doc["per"] = pw + gp;
+    } else { // PPM
+      // One frame, anchored at the trigger (a frame start): count channel
+      // intervals (<2500us between leading edges) until the next sync gap.
+      uint32_t prevLead = 0; bool have = false; int ch = 0; uint32_t frameLen = 0;
+      uint32_t pwSum = 0; uint16_t pwN = 0; uint32_t maxGap = 0;
+      for (int i = trig; i < n; i++) {
+        if (i < n - 1) {
+          uint32_t d = e[i + 1].t - e[i].t;
+          if (d > maxGap) maxGap = d;                 // sync gap = largest segment
+          if (e[i].level == trigLevel && d < 2500) { pwSum += d; pwN++; } // separators
+        }
+        if (e[i].level == trigLevel) {                // leading edge
+          if (have) {
+            if (e[i].t - prevLead > 2500) { frameLen = e[i].t - base; break; } // next frame
+            else ch++;
+          }
+          prevLead = e[i].t; have = true;
+        }
+      }
+      doc["frame"] = frameLen; doc["npulse"] = ch;
+      doc["sync"] = maxGap; doc["pw"] = pwN ? pwSum / pwN : 0;
+    }
   }
   return serializeJson(doc, txbuf, sizeof(txbuf));
 }
@@ -302,7 +338,7 @@ button.stop{background:#bf616a;color:#fff}
 .row .n{width:30px;color:#7b8494}.track{flex:1;height:10px;background:#2a2f3a;border-radius:5px;overflow:hidden}
 .fill{height:100%;background:#88c0d0;width:0}.val{width:42px;text-align:right}
 #bars{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
-canvas{width:100%;height:120px;background:#11131a;border-radius:6px;display:block}
+canvas{width:100%;height:140px;background:#11131a;border-radius:6px;display:block}
 .det{font-size:12px;color:#ebcb8b;margin-bottom:6px}
 .hidden{display:none}
 .proto.disabled{opacity:.35;pointer-events:none}
@@ -331,7 +367,8 @@ canvas{width:100%;height:120px;background:#11131a;border-radius:6px;display:bloc
 <div class="sec" id="waveSec">
   <div class="lbl">Waveform (PPM/PWM)</div>
   <div class="det" id="detInfo"></div>
-  <canvas id="wave" width="600" height="120"></canvas>
+  <canvas id="wave" width="600" height="140"></canvas>
+  <div class="det" id="waveInfo" style="color:#88c0d0"></div>
 </div>
 
 <script>
@@ -390,15 +427,37 @@ function renderBars(arr){
     const pct=Math.max(0,Math.min(100,((v-988)/(2012-988))*100));
     r.querySelector('.fill').style.width=pct+'%'; r.querySelector('.val').textContent=v; });
 }
-function drawWave(t_us,lvl){
+function us(v){ return v>=2000 ? (v/1000).toFixed(2)+' ms' : Math.round(v)+' µs'; }
+function drawWave(d){
+  const t=d.t_us||[], lvl=d.lvl||[];
   const cv=document.getElementById('wave'), x=cv.getContext('2d');
-  x.clearRect(0,0,cv.width,cv.height); if(t_us.length<2) return;
-  const span=t_us[t_us.length-1]||1, sx=cv.width/span, hi=20, lo=100;
+  x.clearRect(0,0,cv.width,cv.height);
+  const wi=document.getElementById('waveInfo');
+  if(t.length<2){ wi.textContent=''; return; }
+  const span=d.span||t[t.length-1]||1, sx=cv.width/span, hi=16, lo=84;
+  // time axis: gridlines + labels
+  const ticks=5;
+  x.font='10px system-ui'; x.lineWidth=1;
+  for(let k=0;k<=ticks;k++){
+    const tt=span*k/ticks, px=Math.min(Math.max(tt*sx,0.5),cv.width-0.5);
+    x.strokeStyle='#222833'; x.beginPath(); x.moveTo(px,8); x.lineTo(px,96); x.stroke();
+    x.fillStyle='#7b8494';
+    const lbl = span>=2000 ? (tt/1000).toFixed(span>=20000?1:2)+'ms' : Math.round(tt)+'µs';
+    x.textAlign = k==0?'left':(k==ticks?'right':'center');
+    x.fillText(lbl, px, 112);
+  }
+  // trace
   x.strokeStyle='#ebcb8b'; x.lineWidth=2; x.beginPath();
   let py=lvl[0]?hi:lo; x.moveTo(0,py);
-  for(let i=0;i<t_us.length;i++){ const px=t_us[i]*sx; const y=lvl[i]?hi:lo;
+  for(let i=0;i<t.length;i++){ const px=t[i]*sx, y=lvl[i]?hi:lo;
     x.lineTo(px,py); x.lineTo(px,y); py=y; }
   x.stroke();
+  // raw readout
+  if(d.per!==undefined){
+    wi.textContent='Pulse '+us(d.pw)+' · Gap '+us(d.gap)+' · Period '+us(d.per)+' ('+(d.per?(1e6/d.per).toFixed(0):0)+' Hz)';
+  } else if(d.frame!==undefined){
+    wi.textContent='Frame '+us(d.frame)+' · '+d.npulse+' pulses · Sync gap '+us(d.sync)+' · Pulse '+us(d.pw);
+  } else wi.textContent='';
 }
 function onMsg(m){
   const d=JSON.parse(m);
@@ -415,7 +474,7 @@ function onMsg(m){
     // Only rebuild controls when the run-state flips (otherwise dropdowns reset).
     if(running!==prevRunning){ prevRunning=running; renderProtos(); renderParams(); }
   } else if(d.t=='wave'){
-    drawWave(d.t_us||[], d.lvl||[]);
+    drawWave(d);
   } else if(d.t=='detect'){
     const di=document.getElementById('detInfo');
     if(!d.valid){ di.textContent='Detect: no signal / undetermined'; return; }
