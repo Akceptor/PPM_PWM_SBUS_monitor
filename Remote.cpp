@@ -168,24 +168,52 @@ static size_t buildWaveform() {
   JsonArray lv = doc.createNestedArray("lvl");
 
   if (n > 1) {
-    // Only send a short, recent window so the plot is readable and the payload
-    // stays tiny: ~3 periods for PWM, ~1.5 frames for PPM.
+    // Show a short window: ~3 periods (PWM) / ~1.5 frames (PPM). Keeps the plot
+    // readable and the payload tiny.
+    uint8_t trigLevel = ppm_is_positive ? 1 : 0; // a pulse's leading edge -> this level
     uint32_t span;
     if (active_type == PWM) {
       uint32_t period = last_cycle_time ? last_cycle_time : 20000; // us
       span = period * 3;
     } else { // PPM: ppm_frame_ms is stored in tenths of a ms
       uint32_t frame = ppm_frame_ms ? (uint32_t)ppm_frame_ms * 100 : 22500; // us
-      span = frame + frame / 2; // ~1.5 frames
+      span = frame + frame / 2;
     }
     uint32_t newest = e[n - 1].t;
-    int from = n - 1;
-    while (from > 0 && (newest - e[from - 1].t) <= span) from--;
-    uint32_t base = e[from].t;
-    for (int i = from; i < n; i++) {
+
+    // TRIGGER: anchor the trace to the most recent pulse leading edge that still
+    // has a full `span` of data after it. For PPM the trigger is a *frame start*
+    // (a leading edge preceded by a sync gap), so frames don't slide. Anchoring
+    // every snapshot to the same feature is what stops the trace from rolling.
+    int trig = -1;
+    for (int i = n - 1; i >= 1; i--) {
+      if (e[i].level != trigLevel) continue;       // not a leading edge
+      if (newest - e[i].t < span) continue;        // need a full span after it
+      if (active_type != PWM) {                    // PPM: require a sync gap before it
+        int p = i - 1;
+        while (p >= 0 && e[p].level != trigLevel) p--;
+        if (p < 0 || (e[i].t - e[p].t) <= 2500) continue; // 2500us = sync threshold
+      }
+      trig = i;
+      break;
+    }
+    // Fallback before enough data is buffered: most-recent time window.
+    if (trig < 0) {
+      trig = n - 1;
+      while (trig > 0 && (newest - e[trig - 1].t) <= span) trig--;
+    }
+
+    uint32_t base = e[trig].t;
+    // Draw the leading edge itself as a vertical line at x=0 (inactive -> active).
+    uint8_t lastLvl = trigLevel ? 0 : 1;
+    ts.add(0); lv.add(lastLvl);
+    for (int i = trig; i < n && (e[i].t - base) <= span; i++) {
       ts.add(e[i].t - base);
       lv.add(e[i].level);
+      lastLvl = e[i].level;
     }
+    // Pin the right edge at a fixed time so the horizontal scale never changes.
+    ts.add(span); lv.add(lastLvl);
   }
   return serializeJson(doc, txbuf, sizeof(txbuf));
 }
