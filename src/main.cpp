@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -6,6 +7,10 @@
 #include "SBUS.h"
 #include "CRSF.h"
 #include "Remote.h"
+
+#define TOUCH_NEXT_PIN  15
+#define TOUCH_OK_PIN    13
+#define TOUCH_THRESHOLD 40
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -157,6 +162,25 @@ void loop() {
   }
   lastBtn = currentBtn;
 
+  {
+    static bool lastTouchNext = false;
+    static bool lastTouchOk   = false;
+    bool touchNext = touchRead(TOUCH_NEXT_PIN) < TOUCH_THRESHOLD;
+    bool touchOk   = touchRead(TOUCH_OK_PIN)   < TOUCH_THRESHOLD;
+    if (touchNext && !lastTouchNext) {
+      if (active_type == NONE) handleShortPress();
+      else stopAllProtocols();
+      delay(150);
+    }
+    if (touchOk && !lastTouchOk) {
+      if (active_type == NONE) handleLongPress();
+      else stopAllProtocols();
+      delay(150);
+    }
+    lastTouchNext = touchNext;
+    lastTouchOk   = touchOk;
+  }
+
   if (serial_active) {
     if (active_type == SBUS) {
       decodeSBUS();
@@ -193,7 +217,12 @@ void loop() {
       display.println("----------------");
       display.print(" > ");
       if (menuState == SELECT_TYPE) {
-        display.println(getTypeName(selected_type));
+        display.print(getTypeName(selected_type));
+        display.print(" (");
+        display.print(touchRead(TOUCH_NEXT_PIN));
+        display.print("/");
+        display.print(touchRead(TOUCH_OK_PIN));
+        display.println(")");
       } else if (menuState == CONFIG_SUB1) {
         display.print(getTypeName(selected_type));
         display.println(" CFG (1/2)");
@@ -232,8 +261,8 @@ void loop() {
         }
       }
       display.setCursor(0, 48);
-      display.println("Short: Next/Cycle");
-      display.println("Long: OK/Start");
+      display.println("[15] Short: Next/");
+      display.println("[13] Long: OK/Start");
     } else {
       display.print("Active: ");
       display.print(getTypeName(active_type));
