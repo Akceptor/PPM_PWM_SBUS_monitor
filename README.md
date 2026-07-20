@@ -40,3 +40,7 @@ The original repository note included the following trainer-port reference:
 ### DATA
 - Signal -> pin 19
 - Button -> pin 0
+### Touch pins
+- "Next" -> pin 13
+- "Ok" -> pin 15
+
