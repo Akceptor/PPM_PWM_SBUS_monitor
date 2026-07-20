@@ -13,6 +13,17 @@ void IRAM_ATTR handleInterrupt() {
   bool pinState = GPIO.in & (1 << SIGNAL_PIN);
   signal_detected = true;
 
+  // Capture edge for waveform / detect (PWM & PPM only).
+  // Critical section so a cross-core reader (detectSignal on the async task)
+  // never copies a torn buffer. This is ~4 stores; negligible ISR overhead.
+  portENTER_CRITICAL_ISR(&edge_mux);
+  uint16_t h = edge_head;
+  edge_buffer[h].t = now;
+  edge_buffer[h].level = pinState ? 1 : 0;
+  edge_head = (h + 1) % EDGE_BUFFER_SIZE;
+  edge_total++;
+  portEXIT_CRITICAL_ISR(&edge_mux);
+
   bool isStartEdge = (active_type == PPM && !ppm_is_positive) ? !pinState : pinState;
 
   if (isStartEdge) { 

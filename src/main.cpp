@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -5,6 +6,11 @@
 #include "PPM_PWM.h"
 #include "SBUS.h"
 #include "CRSF.h"
+#include "Remote.h"
+
+#define TOUCH_NEXT_PIN  15
+#define TOUCH_OK_PIN    13
+#define TOUCH_THRESHOLD 40
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
@@ -49,7 +55,7 @@ void startSelectedProtocol() {
 
 void cycleSelection() {
   int next = (int)selected_type + 1;
-  if (next > (int)CRSF) next = 1; 
+  if (next > (int)REMOTE) next = 1;
   selected_type = (SignalType)next;
 }
 
@@ -59,6 +65,7 @@ const char* getTypeName(SignalType type) {
     case PPM: return "PPM";
     case SBUS: return "SBUS";
     case CRSF: return "CRSF";
+    case REMOTE: return "REMOTE";
     default: return "NONE";
   }
 }
@@ -96,6 +103,11 @@ void handleShortPress() {
 void handleLongPress() {
   if (menuState == SELECT_TYPE) {
     if (selected_type == PWM) startSelectedProtocol();
+    else if (selected_type == REMOTE) {
+      stopAllProtocols();
+      remote_mode = true;
+      remoteBegin();
+    }
     else menuState = CONFIG_SUB1;
   } else if (menuState == CONFIG_SUB1) {
     if (selected_type == SBUS) startSelectedProtocol();
@@ -132,7 +144,14 @@ void loop() {
     pressStart = millis();
   } else if (lastBtn == LOW && currentBtn == HIGH) {
     uint32_t duration = millis() - pressStart;
-    if (duration > LONG_PRESS_MS) {
+    if (remote_mode) {
+      // Any press exits remote mode.
+      if (duration > 50) {
+        stopAllProtocols();   // also resets menuState to SELECT_TYPE
+        remoteEnd();
+        remote_mode = false;
+      }
+    } else if (duration > LONG_PRESS_MS) {
       if (active_type == NONE) handleLongPress();
       else stopAllProtocols();
     } else if (duration > 50) {
@@ -143,6 +162,25 @@ void loop() {
   }
   lastBtn = currentBtn;
 
+  {
+    static bool lastTouchNext = false;
+    static bool lastTouchOk   = false;
+    bool touchNext = touchRead(TOUCH_NEXT_PIN) < TOUCH_THRESHOLD;
+    bool touchOk   = touchRead(TOUCH_OK_PIN)   < TOUCH_THRESHOLD;
+    if (touchNext && !lastTouchNext) {
+      if (active_type == NONE) handleShortPress();
+      else stopAllProtocols();
+      delay(150);
+    }
+    if (touchOk && !lastTouchOk) {
+      if (active_type == NONE) handleLongPress();
+      else stopAllProtocols();
+      delay(150);
+    }
+    lastTouchNext = touchNext;
+    lastTouchOk   = touchOk;
+  }
+
   if (serial_active) {
     if (active_type == SBUS) {
       decodeSBUS();
@@ -151,18 +189,40 @@ void loop() {
     }
   }
 
+  if (remote_mode) {
+    remoteLoop();
+  }
+
   static uint32_t lastDisplayUpdate = 0;
-  if (millis() - lastDisplayUpdate > 100) {
+  // In remote mode the OLED only shows static connection info, so redraw it
+  // rarely: the full I2C framebuffer flush otherwise blocks loop() (~tens of ms)
+  // and delays WebSocket broadcast production.
+  uint32_t displayInterval = remote_mode ? 500 : 100;
+  if (millis() - lastDisplayUpdate > displayInterval) {
     lastDisplayUpdate = millis();
     display.clearDisplay();
     display.setCursor(0, 0);
 
-    if (active_type == NONE) {
+    if (remote_mode) {
+      display.println("REMOTE MODE");
+      display.println("----------------");
+      display.println("SSID: RC-Monitor");
+      display.println("http://10.0.0.1");
+      display.print("Clients: ");
+      display.println(remoteClientCount());
+      display.setCursor(0, 56);
+      display.println("Press: exit");
+    } else if (active_type == NONE) {
       display.println("MODE SELECTION");
       display.println("----------------");
       display.print(" > ");
       if (menuState == SELECT_TYPE) {
-        display.println(getTypeName(selected_type));
+        display.print(getTypeName(selected_type));
+        display.print(" (");
+        display.print(touchRead(TOUCH_NEXT_PIN));
+        display.print("/");
+        display.print(touchRead(TOUCH_OK_PIN));
+        display.println(")");
       } else if (menuState == CONFIG_SUB1) {
         display.print(getTypeName(selected_type));
         display.println(" CFG (1/2)");
@@ -201,8 +261,8 @@ void loop() {
         }
       }
       display.setCursor(0, 48);
-      display.println("Short: Next/Cycle");
-      display.println("Long: OK/Start");
+      display.println("[15] Short: Next/");
+      display.println("[13] Long: OK/Start");
     } else {
       display.print("Active: ");
       display.print(getTypeName(active_type));
